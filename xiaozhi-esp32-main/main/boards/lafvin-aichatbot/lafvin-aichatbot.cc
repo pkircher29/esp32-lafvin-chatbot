@@ -15,8 +15,35 @@
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_lvgl_port.h>
 #include <lvgl.h>
+#include <mqtt_client.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #define TAG "LichuangDevBoard"
+
+// ===== Chuck Custom: Grove Vision I2C + MQTT =====
+#define GROVE_I2C_NUM       I2C_NUM_1
+#define GROVE_SDA_GPIO      GPIO_NUM_17   // Silkscreen-confirmed on Lafvin board
+#define GROVE_SCL_GPIO      GPIO_NUM_18   // Silkscreen-confirmed on Lafvin board
+#define GROVE_I2C_ADDR      0x50
+#define GROVE_I2C_FREQ      400000
+
+#define MQTT_URI            "mqtt://192.168.1.2:1883"
+#define MQTT_USER           "paul"
+#define MQTT_PASS           "KinkyNerds710"
+#define MQTT_SUB_TOPIC      "home/chuck/command"
+#define MQTT_PUB_TOPIC      "home/chuck/state"
+#define MQTT_PUB_PRESENCE   "home/chuck/presence"
+
+static esp_mqtt_client_handle_t mqtt_client = NULL;
+static i2c_master_bus_handle_t grove_i2c_bus = NULL;
+static bool chuck_online = false;
+
+// Forward declarations for Chuck extensions
+static void chuck_mqtt_init(void);
+static void chuck_i2c_init(void);
+static void chuck_i2c_task(void *arg);
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 
 // class Pca9557 : public I2cDevice {
 // public:
@@ -69,12 +96,39 @@ private:
     Camera* camera_ = nullptr;
     // Pca9557* pca9557_;
 
-    const gpio_num_t lcd_cs_pin_ = GPIO_NUM_47;    // Choose an available GPIO pin as LCD chip select
-    const gpio_num_t pa_en_pin_ = GPIO_NUM_48;     // Choose an available GPIO pin as PA enable
+    const gpio_num_t lcd_cs_pin_ = GPIO_NUM_26;    // GPIO 47 is PSRAM CS on OPI boards — can't use
+    const gpio_num_t pa_en_pin_ = GPIO_NUM_27;     // GPIO 48 is PSRAM CLK on OPI boards — can't use
 
 
     void InitializeI2c() {
-        // Initialize I2C peripheral
+        ESP_LOGI(TAG, "DEBUG: I2C bus recovery start");
+        // GPIO 17/18 are used for I2C — do bus recovery first in case SDA is stuck low
+        gpio_config_t io_conf = {};
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        io_conf.mode = GPIO_MODE_OUTPUT;
+        io_conf.pin_bit_mask = (1ULL << AUDIO_CODEC_I2C_SDA_PIN) | (1ULL << AUDIO_CODEC_I2C_SCL_PIN);
+        io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        gpio_config(&io_conf);
+        
+        // Clock SCL up to 9 times to release any stuck device
+        gpio_set_level(AUDIO_CODEC_I2C_SCL_PIN, 1);
+        gpio_set_level(AUDIO_CODEC_I2C_SDA_PIN, 1);
+        for (int i = 0; i < 9; i++) {
+            gpio_set_level(AUDIO_CODEC_I2C_SCL_PIN, 0);
+            esp_rom_delay_us(5);
+            gpio_set_level(AUDIO_CODEC_I2C_SCL_PIN, 1);
+            esp_rom_delay_us(5);
+        }
+        // Send STOP condition
+        gpio_set_level(AUDIO_CODEC_I2C_SDA_PIN, 0);
+        esp_rom_delay_us(5);
+        gpio_set_level(AUDIO_CODEC_I2C_SCL_PIN, 1);
+        esp_rom_delay_us(5);
+        gpio_set_level(AUDIO_CODEC_I2C_SDA_PIN, 1);
+        esp_rom_delay_us(5);
+        
+        ESP_LOGI(TAG, "DEBUG: I2C config start");
         i2c_master_bus_config_t i2c_bus_cfg = {
             .i2c_port = (i2c_port_t)1,
             .sda_io_num = AUDIO_CODEC_I2C_SDA_PIN,
@@ -87,23 +141,27 @@ private:
                 .enable_internal_pullup = 1,
             },
         };
-        ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
+        ESP_LOGI(TAG, "DEBUG: i2c_new_master_bus call");
+        esp_err_t ret = i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_);
+        ESP_LOGI(TAG, "DEBUG: i2c_new_master_bus returned %d", ret);
+        ESP_ERROR_CHECK(ret);
         
         // Initialize LCD CS pin and PA enable pin
-        gpio_config_t io_conf = {};
-        io_conf.intr_type = GPIO_INTR_DISABLE;
-        io_conf.mode = GPIO_MODE_OUTPUT;
-        io_conf.pin_bit_mask = (1ULL << lcd_cs_pin_) | (1ULL << pa_en_pin_);
-        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-        io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-        gpio_config(&io_conf);
+        ESP_LOGI(TAG, "DEBUG: GPIO config start");
+        gpio_config_t io_conf2 = {};
+        io_conf2.intr_type = GPIO_INTR_DISABLE;
+        io_conf2.mode = GPIO_MODE_OUTPUT;
+        io_conf2.pin_bit_mask = (1ULL << lcd_cs_pin_) | (1ULL << pa_en_pin_);
+        io_conf2.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io_conf2.pull_up_en = GPIO_PULLUP_DISABLE;
+        gpio_config(&io_conf2);
         
         // Set LCD CS pin high by default (deselected)
         gpio_set_level(lcd_cs_pin_, 1);
         
         // Set PA enable pin low by default (disable speaker output)
         gpio_set_level(pa_en_pin_, 0);
-        // Initialize PCA9557
+        ESP_LOGI(TAG, "DEBUG: InitializeI2c done");
     }
 
     void InitializeSpi() {
@@ -265,15 +323,23 @@ private:
 
 public:
     LichuangDevBoard() : boot_button_(BOOT_BUTTON_GPIO) {
+        ESP_LOGI(TAG, "DEBUG: InitializeI2c start");
         InitializeI2c();
+        ESP_LOGI(TAG, "DEBUG: InitializeSpi start");
         InitializeSpi();
+        ESP_LOGI(TAG, "DEBUG: InitializeSt7789Display start");
         InitializeSt7789Display();
-        // InitializeTouch();
+        ESP_LOGI(TAG, "DEBUG: InitializeButtons start");
         InitializeButtons();
-        // InitializeCamera();
+        ESP_LOGI(TAG, "DEBUG: InitializeTools start");
         InitializeTools();
-
+        ESP_LOGI(TAG, "DEBUG: chuck_i2c_init start");
+        chuck_i2c_init();
+        ESP_LOGI(TAG, "DEBUG: chuck_mqtt_init start");
+        chuck_mqtt_init();
+        ESP_LOGI(TAG, "DEBUG: RestoreBrightness start");
         GetBacklight()->RestoreBrightness();
+        ESP_LOGI(TAG, "DEBUG: Board constructor done");
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -296,5 +362,173 @@ public:
         return camera_;
     }
 };
+
+// ===== Chuck Custom: Grove Vision I2C Implementation =====
+static void chuck_i2c_init(void) {
+    ESP_LOGI(TAG, "Chuck: Initializing Grove Vision I2C on SDA=17, SCL=18");
+    
+    i2c_master_bus_config_t bus_cfg = {
+        .i2c_port = GROVE_I2C_NUM,
+        .sda_io_num = GROVE_SDA_GPIO,
+        .scl_io_num = GROVE_SCL_GPIO,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .intr_priority = 0,
+        .trans_queue_depth = 0,
+        .flags = {
+            .enable_internal_pullup = 1,
+        },
+    };
+    esp_err_t ret = i2c_new_master_bus(&bus_cfg, &grove_i2c_bus);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Chuck: Failed to init I2C bus: %s", esp_err_to_name(ret));
+        return;
+    }
+    ESP_LOGI(TAG, "Chuck: Grove Vision I2C bus initialized");
+}
+
+static void chuck_i2c_task(void *arg) {
+    ESP_LOGI(TAG, "Chuck: Grove Vision reader task started");
+    uint8_t data[6];
+    
+    // First, run a bus scan to help debug
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    ESP_LOGI(TAG, "Chuck: Scanning Grove Vision bus...");
+    for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+        esp_err_t ret = i2c_master_probe(grove_i2c_bus, addr, 100);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Chuck: Found I2C device at 0x%02x", addr);
+        }
+    }
+    
+    // Add the Grove Vision device to the bus
+    i2c_master_dev_handle_t dev_handle = NULL;
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = GROVE_I2C_ADDR,
+        .scl_speed_hz = GROVE_I2C_FREQ,
+    };
+    esp_err_t ret = i2c_master_bus_add_device(grove_i2c_bus, &dev_cfg, &dev_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Chuck: Failed to add Grove Vision device to I2C bus: %s", esp_err_to_name(ret));
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "Chuck: Grove Vision device added to I2C bus");
+    
+    while (1) {
+        // Try to read from Grove Vision AI V2
+        // Protocol TBD — start with a generic read to see what responds
+        ret = i2c_master_receive(dev_handle, data, sizeof(data), 1000);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Chuck: Grove data: %02x %02x %02x %02x %02x %02x",
+                     data[0], data[1], data[2], data[3], data[4], data[5]);
+            
+            if (mqtt_client != NULL && chuck_online) {
+                // Publish raw data to MQTT for HA to parse
+                char payload[64];
+                snprintf(payload, sizeof(payload),
+                         "{\"raw\":\"%02x%02x%02x%02x%02x%02x\"}",
+                         data[0], data[1], data[2], data[3], data[4], data[5]);
+                esp_mqtt_client_publish(mqtt_client, MQTT_PUB_TOPIC, payload, 0, 1, 0);
+            }
+        } else {
+            ESP_LOGD(TAG, "Chuck: No Grove data this cycle (%s)", esp_err_to_name(ret));
+        }
+        vTaskDelay(pdMS_TO_TICKS(3000)); // Poll every 3 seconds to be gentle
+    }
+}
+
+// ===== Chuck Custom: MQTT Implementation =====
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
+    esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
+    
+    switch ((esp_mqtt_event_id_t)event_id) {
+    case MQTT_EVENT_CONNECTED: {
+        ESP_LOGI(TAG, "Chuck: MQTT connected to HA broker");
+        chuck_online = true;
+        esp_mqtt_client_subscribe(mqtt_client, MQTT_SUB_TOPIC, 1);
+        // Publish presence
+        esp_mqtt_client_publish(mqtt_client, MQTT_PUB_PRESENCE, 
+                               "{\"status\":\"online\",\"device\":\"chuck\"}", 0, 1, 0);
+        // Publish birth announcement for HA auto-discovery
+        const char *birth_msg = "{"
+            "\"name\":\"Chuck\","
+            "\"unique_id\":\"chuck_lafvin\","
+            "\"state_topic\":\"" MQTT_PUB_TOPIC "\","
+            "\"availability_topic\":\"" MQTT_PUB_PRESENCE "\","
+            "\"device\":{\"identifiers\":[\"chuck_lafvin\"],\"name\":\"Chuck-in-a-Box\",\"manufacturer\":\"Lafvin+Xiaozhi\"}"
+            "}";
+        esp_mqtt_client_publish(mqtt_client, "homeassistant/sensor/chuck/config", 
+                               birth_msg, 0, 1, true); // retained
+        break;
+    }
+    case MQTT_EVENT_DISCONNECTED:
+        ESP_LOGW(TAG, "Chuck: MQTT disconnected from HA broker");
+        chuck_online = false;
+        break;
+    case MQTT_EVENT_DATA: {
+        ESP_LOGI(TAG, "Chuck: Received command on %.*s: %.*s",
+                 event->topic_len, event->topic,
+                 event->data_len, event->data);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%.*s", event->data_len, event->data);
+        auto& app = Application::GetInstance();
+        app.Alert("mqtt", msg, "happy", "");
+        break;
+    }
+    case MQTT_EVENT_ERROR:
+        ESP_LOGE(TAG, "Chuck: MQTT error — transport type: %d", 
+                 event->error_handle->error_type);
+        break;
+    case MQTT_EVENT_SUBSCRIBED:
+    case MQTT_EVENT_UNSUBSCRIBED:
+    case MQTT_EVENT_PUBLISHED:
+    case MQTT_EVENT_BEFORE_CONNECT:
+    case MQTT_EVENT_DELETED:
+    case MQTT_USER_EVENT:
+    default:
+        break;
+    }
+}
+
+static void chuck_mqtt_init(void) {
+    ESP_LOGI(TAG, "Chuck: Initializing MQTT client");
+    
+    esp_mqtt_client_config_t mqtt_cfg = {
+        .broker = {
+            .address = {
+                .uri = MQTT_URI,
+            },
+        },
+        .credentials = {
+            .username = MQTT_USER,
+            .authentication = {
+                .password = MQTT_PASS,
+            },
+        },
+        .session = {
+            .keepalive = 60,
+        },
+    };
+    
+    mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
+    if (mqtt_client == NULL) {
+        ESP_LOGE(TAG, "Chuck: Failed to create MQTT client");
+        return;
+    }
+    
+    esp_mqtt_client_register_event(mqtt_client, (esp_mqtt_event_id_t)ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_err_t ret = esp_mqtt_client_start(mqtt_client);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Chuck: Failed to start MQTT client: %s", esp_err_to_name(ret));
+        return;
+    }
+    
+    ESP_LOGI(TAG, "Chuck: MQTT client started, will connect to " MQTT_URI);
+    
+    // Start I2C reader task
+    xTaskCreate(chuck_i2c_task, "chuck_i2c", 4096, NULL, 5, NULL);
+}
 
 DECLARE_BOARD(LichuangDevBoard);

@@ -60,11 +60,15 @@ bool Application::SetDeviceState(DeviceState state) {
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
+    ESP_LOGI(TAG, "DEBUG: Application::Initialize start");
     SetDeviceState(kDeviceStateStarting);
 
     // Setup the display
+    ESP_LOGI(TAG, "DEBUG: GetDisplay start");
     auto display = board.GetDisplay();
+    ESP_LOGI(TAG, "DEBUG: SetupUI start");
     display->SetupUI();
+    ESP_LOGI(TAG, "DEBUG: SetupUI done");
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
 

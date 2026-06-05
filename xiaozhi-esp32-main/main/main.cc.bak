@@ -1,0 +1,279 @@
+#include <stdio.h>
+#include <string.h>
+#include <esp_log.h>
+#include <esp_err.h>
+#include <nvs_flash.h>
+#include <esp_event.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+#include <mqtt_client.h>
+#include <driver/i2c.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <lvgl.h>
+
+// I2C configuration for Grove Vision AI V2
+#define I2C_MASTER_NUM I2C_NUM_0
+#define I2C_MASTER_SDA_GPIO 21 // Adjust based on your wiring
+#define I2C_MASTER_SCL_GPIO 22 // Adjust based on your wiring
+#define I2C_MASTER_FREQ_HZ 400000
+#define GROVE_VISION_ADDR 0x50 // Example address, check the actual address of your device
+
+// MQTT configuration
+#define MQTT_BROKER_URI "mqtt://192.168.1.2:1883"
+#define MQTT_USERNAME "paul"
+#define MQTT_PASSWORD "KinkyNerds710"
+#define MQTT_SUBTOPIC "home/chuck/command"
+#define MQTT_PUBTOPIC "home/chuck/state"
+
+// Shared data between tasks
+typedef struct {
+    char message[128];
+    bool face_detected;
+    char person_name[32];
+} shared_data_t;
+
+static shared_data_t shared_data;
+static QueueHandle_t gui_queue;
+
+// Forward declarations
+static void wifi_init(void);
+static void mqtt_app_start(void);
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
+static void i2c_init(void);
+static void i2c_task(void *arg);
+static void gui_task(void *arg);
+
+extern "C" void app_main(void)
+{
+    // Initialize NVS
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGI("MAIN", "Erasing NVS flash");
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    // Initialize WiFi
+    wifi_init();
+
+    // Initialize I2C
+    i2c_init();
+
+    // Initialize LVGL
+    lv_init();
+    // TODO: Initialize display driver (we'll reuse the existing one from the project)
+    // For now, we'll create a simple label on the screen.
+    // We assume the display is initialized via the LVGL display driver in the project.
+    // If not, we would need to initialize the display driver (e.g., for ST7789) here.
+    // Since we are reusing the existing project, we hope that the display is initialized elsewhere.
+    // Alternatively, we can call the LVGL display initialization from the existing code.
+    // For simplicity, we'll assume the display is ready and create a label on the active screen.
+
+    // Create a shared queue for GUI updates
+    gui_queue = xQueueCreate(10, sizeof(shared_data_t));
+
+    // Start tasks
+    xTaskCreate(mqtt_app_start, "mqtt_task", 4096, NULL, 5, NULL);
+    xTaskCreate(i2c_task, "i2c_task", 4096, NULL, 4, NULL);
+    xTaskCreate(gui_task, "gui_task", 4096, NULL, 3, NULL);
+
+    // Start the LVGL timer task (required for LVGL)
+    const esp_timer_create_args_t lvgl_tick_timer_args = {
+        .callback = [](void* arg) {
+            lv_tick_inc(10);
+            return;
+        },
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "lvgl_tick"
+    };
+    esp_timer_handle_t lvgl_tick_timer;
+    ESP_ERROR_CHECK(esp_timer_create(&lvgl_tick_timer_args, &lvgl_tick_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(lvgl_tick_timer, 10 * 1000)); // 10ms
+
+    // Main loop does nothing; all work is in tasks
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void wifi_init(void)
+{
+    ESP_LOGI("WIFI", "Initializing WiFi");
+    esp_netif_init();
+    esp_event_loop_create_default();
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    wifi_config_t wifi_config = {
+        .sta = {
+            .ssid = "Gremlin Cage 2", // Your WiFi SSID
+            .password = "starwars5",   // Your WiFi password
+            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            .pmf_cfg = {
+                .capable = true,
+                .required = false
+            },
+        },
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_connect());
+
+    ESP_LOGI("WIFI", "WiFi started, waiting for connection");
+}
+
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    ESP_LOGD("MQTT", "Event dispatched from event base=%s, event_id=%d", base, event_id);
+    esp_mqtt_event_handle_t event = esp_mqtt_event_handle_t(event_data);
+    esp_mqtt_client_handle_t client = event->client;
+    int msg_id;
+    switch ((esp_mqtt_event_id_t)event_id) {
+        case MQTT_EVENT_CONNECTED:
+            ESP_LOGI("MQTT", "MQTT_EVENT_CONNECTED");
+            msg_id = esp_mqtt_client_subscribe(client, MQTT_SUBTOPIC, 0);
+            ESP_LOGI("MQTT", "sent subscribe successful, msg_id=%d", msg_id);
+
+            // Publish a connection message
+            char state_msg[64];
+            snprintf(state_msg, sizeof(state_msg), "Chuck online");
+            esp_mqtt_client_publish(client, MQTT_PUBTOPIC, state_msg, 0, 1, 0);
+            break;
+        case MQTT_EVENT_DISCONNECTED:
+            ESP_LOGI("MQTT", "MQTT_EVENT_DISCONNECTED");
+            break;
+        case MQTT_EVENT_SUBSCRIBED:
+            ESP_LOGI("MQTT", "MQTT_EVENT_SUBSCRIBED, msg_id=%d", event->msg_id);
+            break;
+        case MQTT_EVENT_UNSUBSCRIBED:
+            ESP_LOGI("MQTT", "MQTT_EVENT_UNSUBSCRIBED, msg_id=%d", event->msg_id);
+            break;
+        case MQTT_EVENT_PUBLISHED:
+            ESP_LOGI("MQTT", "MQTT_EVENT_PUBLISHED, msg_id=%d", event->msg_id);
+            break;
+        case MQTT_EVENT_DATA:
+            ESP_LOGI("MQTT", "MQTT_EVENT_DATA");
+            printf("TOPIC=%.*s\r\n", event->topic_len, event->topic);
+            printf("DATA=%.*s\r\n", event->data_len, event->data);
+            // Copy the received message to shared_data for the GUI task
+            strncpy(shared_data.message, event->data, sizeof(shared_data.message) - 1);
+            shared_data.message[sizeof(shared_data.message) - 1] = '\0';
+            // Send a copy to the GUI queue
+            if (gui_queue != NULL) {
+                xQueueSend(gui_queue, &shared_data, 0);
+            }
+            break;
+        case MQTT_EVENT_ERROR:
+            ESP_LOGI("MQTT", "MQTT_EVENT_ERROR");
+            if (event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+                ESP_LOGI("MQTT", "Last error code reported from esp-tls: 0x%x", event->error_handle->esp_tls_last_esp_err);
+                ESP_LOGI("MQTT", "Last tls stack error number: 0x%x", event->error_handle->esp_tls_stack_err);
+                ESP_LOGI("MQTT", "Last captured errno : %d (%s)",  event->error_handle->esp_tls_sock_ernno,  strerror(event->error_handle->esp_tls_sock_ernno));
+            } else if (event->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+                ESP_LOGI("MQTT", "Connection refused error: 0x%x", event->error_handle->connect_return_code);
+            } else if (event->error_handle->error_type == MQTT_ERROR_TYPE_TRANSPORT) {
+                ESP_LOGI("MQTT", "Last error code reported from esp-netif: 0x%x", event->error_handle->esp_netif_sock_ernn);
+                ESP_LOGI("MQTT", "Last errno : %d (%s)",  event->error_handle->esp_netif_sock_ernn,  strerror(event->error_handle->esp_netif_sock_ernn));
+            }
+            break;
+        default:
+            ESP_LOGI("MQTT", "Other event id:%d", event->msg_id);
+            break;
+    }
+}
+
+static void mqtt_app_start(void)
+{
+    ESP_LOGI("MQTT", "Starting MQTT");
+    esp_mqtt_client_config_t mqtt_cfg = {
+        .uri = MQTT_BROKER_URI,
+        .username = MQTT_USERNAME,
+        .password = MQTT_PASSWORD,
+        .keepalive = 120,
+        .disable_clean_session = 0,
+        .disable_auto_reconnect = false,
+    };
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt_cfg);
+    esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_mqtt_client_start(client);
+}
+
+static void i2c_init(void)
+{
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_GPIO,
+        .scl_io_num = I2C_MASTER_SCL_GPIO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+        // .clk_flags = 0,          /*!< Optional, you can use I2C_SCLK_SRC_FLAG_* flags to choose i2c source clock here. */
+    };
+    ESP_ERROR_CHECK(i2c_param_config(I2C_MASTER_NUM, &conf));
+    ESP_ERROR_CHECK(i2c_driver_install(I2C_MASTER_NUM, I2C_MODE_MASTER, 0, 0, 0));
+    ESP_LOGI("I2C", "I2C initialized successfully");
+}
+
+static void i2c_task(void *arg)
+{
+    uint8_t data[2]; // Example: we expect 2 bytes from the Grove Vision AI
+    while (1) {
+        // Read from the Grove Vision AI
+        // We assume the device sends: [face_detected (0 or 1), person_id]
+        // In reality, we need to check the actual protocol of the Grove Vision AI V2.
+        // For now, we'll simulate.
+        esp_err_t ret = i2c_master_read_from_device(I2C_MASTER_NUM, GROVE_VISION_ADDR, data, sizeof(data), 1000 / portTICK_PERIOD_MS);
+        if (ret == ESP_OK) {
+            shared_data.face_detected = (data[0] != 0);
+            // Map person_id to a name (for now, just show the ID)
+            snprintf(shared_data.person_name, sizeof(shared_data.person_name), "Person %d", data[1]);
+            // Send update to GUI queue
+            if (gui_queue != NULL) {
+                xQueueSend(gui_queue, &shared_data, 0);
+            }
+        } else {
+            ESP_LOGW("I2C", "Failed to read from I2C device: %d", ret);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000)); // Read every second
+    }
+}
+
+static void gui_task(void *arg)
+{
+    // Create a simple label on the screen
+    lv_obj_t *label = lv_label_create(lv_scr_act());
+    lv_label_set_text(label, "Initializing...");
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+
+    while (1) {
+        // Check for updates from the queue
+        if (gui_queue != NULL) {
+            if (xQueueReceive(gui_queue, &shared_data, 0) == pdPASS) {
+                // Update the label based on shared data
+                if (shared_data.face_detected) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "Hello, %s!", shared_data.person_name);
+                    lv_label_set_text(label, buf);
+                } else {
+                    // If we have a message from MQTT, show it; otherwise, show a default
+                    if (strlen(shared_data.message) > 0) {
+                        lv_label_set_text(label, shared_data.message);
+                    } else {
+                        lv_label_set_text(label, "No face detected");
+                    }
+                }
+            }
+        }
+
+        // Periodically call lv_task_handler
+        lv_task_handler();
+        vTaskDelay(pdMS_TO_TICKS(5)); // 5ms delay for LVGL
+    }
+}
