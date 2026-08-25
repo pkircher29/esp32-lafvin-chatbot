@@ -21,16 +21,38 @@
 
 #define TAG "LichuangDevBoard"
 
-// ===== Chuck Custom: Grove Vision I2C + MQTT =====
-#define GROVE_I2C_NUM       I2C_NUM_1
-#define GROVE_SDA_GPIO      GPIO_NUM_17   // Silkscreen-confirmed on Lafvin board
-#define GROVE_SCL_GPIO      GPIO_NUM_18   // Silkscreen-confirmed on Lafvin board
+// ===== Chuck Custom: Grove Vision + MQTT =====
+//
+// The Grove Vision module hangs off the SAME physical I2C bus as the audio
+// codec: GPIO 17 (SDA) / GPIO 18 (SCL), silkscreen-confirmed on the Lafvin
+// board. There is one bus here, not two, so this code does NOT open its own
+// I2C port -- it borrows the handle InitializeI2c() already created.
+//
+// Opening a second bus was the bootloop: i2c_new_master_bus() on an already
+// registered port returns ESP_ERR_INVALID_STATE, the handle stayed NULL, and
+// the reader task faulted on it.
 #define GROVE_I2C_ADDR      0x50
 #define GROVE_I2C_FREQ      400000
 
-#define MQTT_URI            "mqtt://192.168.1.2:1883"
-#define MQTT_USER           "paul"
-#define MQTT_PASS           "KinkyNerds710"
+// MQTT settings are build-time configuration, never source constants.
+// Set them in sdkconfig.defaults, or pass -D on the command line, e.g.
+//
+//   idf.py build -DCHUCK_MQTT_URI='"mqtt://192.168.1.2:1883"' \
+//                -DCHUCK_MQTT_USER='"paul"' \
+//                -DCHUCK_MQTT_PASS='"..."'
+//
+// With no URI configured the MQTT client is simply not started, so a stock
+// build of this board is functional without a broker.
+#ifndef CHUCK_MQTT_URI
+#define CHUCK_MQTT_URI      ""
+#endif
+#ifndef CHUCK_MQTT_USER
+#define CHUCK_MQTT_USER     ""
+#endif
+#ifndef CHUCK_MQTT_PASS
+#define CHUCK_MQTT_PASS     ""
+#endif
+
 #define MQTT_SUB_TOPIC      "home/chuck/command"
 #define MQTT_PUB_TOPIC      "home/chuck/state"
 #define MQTT_PUB_PRESENCE   "home/chuck/presence"
@@ -41,7 +63,7 @@ static bool chuck_online = false;
 
 // Forward declarations for Chuck extensions
 static void chuck_mqtt_init(void);
-static void chuck_i2c_init(void);
+static void chuck_i2c_init(i2c_master_bus_handle_t shared_bus);
 static void chuck_i2c_task(void *arg);
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 
@@ -129,6 +151,8 @@ private:
         esp_rom_delay_us(5);
         
         ESP_LOGI(TAG, "DEBUG: I2C config start");
+        // NOTE: this claims I2C port 1 for GPIO 17/18. Nothing else may call
+        // i2c_new_master_bus() for port 1 again -- see chuck_i2c_init().
         i2c_master_bus_config_t i2c_bus_cfg = {
             .i2c_port = (i2c_port_t)1,
             .sda_io_num = AUDIO_CODEC_I2C_SDA_PIN,
@@ -275,6 +299,10 @@ private:
     //     }
     // }
 
+    // NOTE before re-enabling: CAMERA_PIN_D3 is GPIO 17 and CAMERA_PIN_D1 is
+    // GPIO 18 -- the same two pads the audio codec I2C bus uses. The camera
+    // cannot be brought up as configured while that bus is live. Move the
+    // camera data lines (or the codec bus) first; see HARDWARE.md.
     // void InitializeCamera() {
     //     // Open camera power
     //     pca9557_->SetOutputState(2, 0);
@@ -334,7 +362,8 @@ public:
         ESP_LOGI(TAG, "DEBUG: InitializeTools start");
         InitializeTools();
         ESP_LOGI(TAG, "DEBUG: chuck_i2c_init start");
-        chuck_i2c_init();
+        // Share the bus created above rather than opening a second one.
+        chuck_i2c_init(i2c_bus_);
         ESP_LOGI(TAG, "DEBUG: chuck_mqtt_init start");
         chuck_mqtt_init();
         ESP_LOGI(TAG, "DEBUG: RestoreBrightness start");
@@ -364,32 +393,34 @@ public:
 };
 
 // ===== Chuck Custom: Grove Vision I2C Implementation =====
-static void chuck_i2c_init(void) {
-    ESP_LOGI(TAG, "Chuck: Initializing Grove Vision I2C on SDA=17, SCL=18");
-    
-    i2c_master_bus_config_t bus_cfg = {
-        .i2c_port = GROVE_I2C_NUM,
-        .sda_io_num = GROVE_SDA_GPIO,
-        .scl_io_num = GROVE_SCL_GPIO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .intr_priority = 0,
-        .trans_queue_depth = 0,
-        .flags = {
-            .enable_internal_pullup = 1,
-        },
-    };
-    esp_err_t ret = i2c_new_master_bus(&bus_cfg, &grove_i2c_bus);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Chuck: Failed to init I2C bus: %s", esp_err_to_name(ret));
+//
+// Takes the bus handle the board already owns. Opening a second master bus on
+// I2C port 1 -- which is what this function used to do -- fails with
+// ESP_ERR_INVALID_STATE because InitializeI2c() registered that port first,
+// and the resulting NULL handle then panicked the reader task on every boot.
+static void chuck_i2c_init(i2c_master_bus_handle_t shared_bus) {
+    if (shared_bus == NULL) {
+        ESP_LOGE(TAG, "Chuck: no shared I2C bus; Grove Vision disabled");
         return;
     }
-    ESP_LOGI(TAG, "Chuck: Grove Vision I2C bus initialized");
+    grove_i2c_bus = shared_bus;
+    ESP_LOGI(TAG, "Chuck: Grove Vision sharing codec I2C bus (SDA=%d, SCL=%d)",
+             AUDIO_CODEC_I2C_SDA_PIN, AUDIO_CODEC_I2C_SCL_PIN);
+
+    // Only now is it safe to start the reader.
+    xTaskCreate(chuck_i2c_task, "chuck_i2c", 4096, NULL, 5, NULL);
 }
 
 static void chuck_i2c_task(void *arg) {
     ESP_LOGI(TAG, "Chuck: Grove Vision reader task started");
     uint8_t data[6];
+
+    // Defensive: the task must never outlive a valid bus handle.
+    if (grove_i2c_bus == NULL) {
+        ESP_LOGE(TAG, "Chuck: Grove I2C bus is NULL; reader task exiting");
+        vTaskDelete(NULL);
+        return;
+    }
     
     // First, run a bus scan to help debug
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -493,18 +524,25 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 }
 
 static void chuck_mqtt_init(void) {
+    // No broker configured -> no MQTT. A stock build must not depend on one
+    // person's home network being reachable.
+    if (CHUCK_MQTT_URI[0] == '\0') {
+        ESP_LOGI(TAG, "Chuck: no CHUCK_MQTT_URI configured; MQTT disabled");
+        return;
+    }
+
     ESP_LOGI(TAG, "Chuck: Initializing MQTT client");
     
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker = {
             .address = {
-                .uri = MQTT_URI,
+                .uri = CHUCK_MQTT_URI,
             },
         },
         .credentials = {
-            .username = MQTT_USER,
+            .username = CHUCK_MQTT_USER,
             .authentication = {
-                .password = MQTT_PASS,
+                .password = CHUCK_MQTT_PASS,
             },
         },
         .session = {
@@ -525,10 +563,7 @@ static void chuck_mqtt_init(void) {
         return;
     }
     
-    ESP_LOGI(TAG, "Chuck: MQTT client started, will connect to " MQTT_URI);
-    
-    // Start I2C reader task
-    xTaskCreate(chuck_i2c_task, "chuck_i2c", 4096, NULL, 5, NULL);
+    ESP_LOGI(TAG, "Chuck: MQTT client started, will connect to " CHUCK_MQTT_URI);
 }
 
 DECLARE_BOARD(LichuangDevBoard);

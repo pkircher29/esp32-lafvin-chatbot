@@ -15,6 +15,9 @@
 #define AUDIO_I2S_GPIO_DOUT GPIO_NUM_45
 
 #define AUDIO_CODEC_USE_PCA9557
+// Silkscreen-confirmed on the Lafvin board. These are also the pins the Grove
+// Vision module sits on -- one bus, two devices, registered once in
+// InitializeI2c() on I2C port 1. See HARDWARE.md.
 #define AUDIO_CODEC_I2C_SDA_PIN  GPIO_NUM_17
 #define AUDIO_CODEC_I2C_SCL_PIN  GPIO_NUM_18
 #define AUDIO_CODEC_ES8311_ADDR  ES8311_CODEC_DEFAULT_ADDR
@@ -37,7 +40,15 @@
 #define DISPLAY_BACKLIGHT_PIN GPIO_NUM_42
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
 
-/* Camera pins */
+/* Camera pins
+ *
+ * WARNING -- unresolved pin conflict. D3 (GPIO 17) and D1 (GPIO 18) are the
+ * same pads as AUDIO_CODEC_I2C_SDA_PIN / AUDIO_CODEC_I2C_SCL_PIN above, and
+ * SIOD/SIOC (GPIO 1/2) are where the codec I2C bus lived before it was moved.
+ * The camera block in lafvin-aichatbot.cc is commented out, so nothing today
+ * drives these -- but enabling it as written would put two peripherals on one
+ * pad. Reassign the camera data lines before bringing the camera up.
+ */
 #define CAMERA_PIN_PWDN GPIO_NUM_NC
 #define CAMERA_PIN_RESET GPIO_NUM_NC
 #define CAMERA_PIN_XCLK GPIO_NUM_5
@@ -48,9 +59,9 @@
 #define CAMERA_PIN_D6 GPIO_NUM_4
 #define CAMERA_PIN_D5 GPIO_NUM_6
 #define CAMERA_PIN_D4 GPIO_NUM_15
-#define CAMERA_PIN_D3 GPIO_NUM_17
+#define CAMERA_PIN_D3 GPIO_NUM_17   // CONFLICT: codec I2C SDA
 #define CAMERA_PIN_D2 GPIO_NUM_8
-#define CAMERA_PIN_D1 GPIO_NUM_18
+#define CAMERA_PIN_D1 GPIO_NUM_18   // CONFLICT: codec I2C SCL
 #define CAMERA_PIN_D0 GPIO_NUM_16
 #define CAMERA_PIN_VSYNC GPIO_NUM_3
 #define CAMERA_PIN_HREF GPIO_NUM_46
